@@ -13,7 +13,10 @@ import time
 from typing import Dict, Any, List, Tuple, Union
 from scipy.spatial import cKDTree
 from shapely.geometry import Polygon
-from math import isfinite
+from math import isfinite, cos, sin, tau
+import plotly.graph_objects as go
+from plotly.colors import qualitative
+
 
 def outline_mesh_to_domain_file(gdf, filename):
     if len(gdf) == 0:
@@ -711,7 +714,7 @@ def write_ichnos_wells(filename, Eid, XY, T, B, RT=None, randomize=False,*, head
         np.random.default_rng().shuffle(order)
 
     with Path(filename).expanduser().open("w", encoding="utf-8") as f:
-        f.write("100 25 10.500\n")
+        f.write(f"{settings['npart']} {settings['nlay']} {settings['rad']:.3f}\n")
         for i in order:
             x, y, t, b, rt = values[i]
             f.write(f"{int(ids.iat[i])} {x:.3f} {y:.3f} {t:.3f} {b:.3f} {rt:.3f}\n")
@@ -860,6 +863,59 @@ def read_ichnos_processor_polys(filename, crs=None):
             raise ValueError(f"{path}:{extra[0]}: extra data after {nproc} polygons")
 
     return gpd.GeoDataFrame(records, geometry="geometry", crs=crs)
+
+
+def plot_well_particles(npart=100, nlay=25, rad=10.5, top=50, bot=0):
+    """Return a Plotly figure for a well centered at (0, 0)."""
+    if nlay <= 0 or npart < nlay or rad < 0:
+        raise ValueError("Require nlay > 0, npart >= nlay, and rad >= 0")
+
+    particles_per_layer = npart // nlay
+    particle_spacing = tau / particles_per_layer
+    colors = qualitative.Dark24
+    ring_angles = [tau * index / 120 for index in range(121)]
+    ring_x = [rad * cos(angle) for angle in ring_angles]
+    ring_y = [rad * sin(angle) for angle in ring_angles]
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter3d(
+        x=[0, 0], y=[0, 0], z=[bot, top],
+        mode="lines", name="Well screen",
+        line=dict(color="#202124", width=9),
+    ))
+    for layer in range(nlay):
+        # Ichnos linspace returns the upper endpoint for a single sample.
+        fraction = layer / (nlay - 1) if nlay > 1 else 1.0
+        z = top if layer == nlay - 1 else bot + (top - bot) * fraction
+        phase = tau * fraction
+        angles = [
+            phase + (index + 0.5) * particle_spacing
+            for index in range(particles_per_layer)
+        ]
+        color = colors[layer % len(colors)]
+        name = f"Layer {layer + 1} ({z:.2f} m)"
+        fig.add_trace(go.Scatter3d(
+            x=ring_x, y=ring_y, z=[z] * len(ring_x),
+            mode="lines", name=name, legendgroup=name, showlegend=False,
+            line=dict(color=color, width=2), hoverinfo="skip",
+        ))
+        fig.add_trace(go.Scatter3d(
+            x=[rad * cos(angle) for angle in angles],
+            y=[rad * sin(angle) for angle in angles],
+            z=[z] * particles_per_layer,
+            mode="markers", name=name, legendgroup=name,
+            marker=dict(color=color, size=5),
+            hovertemplate="x = %{x:.2f} m<br>y = %{y:.2f} m<br>z = %{z:.2f} m",
+        ))
+
+    fig.update_layout(
+        title=f"{particles_per_layer * nlay} particles on {nlay} layers",
+        scene=dict(
+            xaxis_title="x (m)", yaxis_title="y (m)",
+            zaxis_title="Elevation (m)", aspectmode="data",
+        ),
+    )
+    return fig
 
 
 

@@ -3,55 +3,211 @@ import numpy as np
 import geopandas as gpd
 from shapely.geometry import Polygon, LineString
 import plotly.graph_objects as go
+from io import BytesIO
 
-def read_urf_calc(prefix_filename, nproc, n_strml, por, show_progress=False):
-    col_names = ['SrcID', 'SrcInd', 'Eid', 'Sid', 'ER',
-                 'p_cdsX', 'p_cdsY', 'p_cdsZ', 'v_cds',
-                 'p_lndX', 'p_lndY', 'Len']
+def read_urf_calc(prefix_filename, nproc, n_strml, por,
+                  show_progress=False):
 
-    urf_data = pd.DataFrame(np.nan, index=range(n_strml), columns=col_names)
+    col_names = [
+        'SrcID', 'SrcInd', 'Eid', 'Sid', 'ER',
+        'p_cdsX', 'p_cdsY', 'p_cdsZ', 'v_cds',
+        'p_lndX', 'p_lndY', 'Len'
+    ]
+
+    data_cols = col_names[2:]
+
+    msa_cols = [
+        f"{suffix}{k}"
+        for k in por
+        for suffix in ['mean', 'std', 'Age']
+    ]
+
+    required_cols = data_cols + msa_cols
+
+    urf_data = pd.DataFrame(
+        np.nan, index=range(n_strml), columns=col_names
+    )
+
     urf_msa = np.full((n_strml, 3 * len(por)), np.nan)
 
+    errors = []
+
+    error_cols = [
+        'File', 'Rank', 'Line',
+        'ExpectedCols', 'ActualCols',
+        'NullBytes', 'Reason'
+    ]
+
     ida = 0
+
     for ii in range(nproc):
+
         fname = prefix_filename + f"{ii}.dat"
-        #print("update2")
+
         if show_progress:
             print(f"Reading {fname}")
-        df = pd.read_table(fname, sep=',', index_col=False)
-        df.columns = df.columns.str.strip()
 
-        nrows = df.shape[0]
-        idb = ida + nrows
-        urf_data.iloc[ida:idb, urf_data.columns.get_loc('SrcID')] = int(ii)
-        urf_data.iloc[ida:idb, urf_data.columns.get_loc('SrcInd')] = range(ida, idb)
-        for col in ['Eid', 'Sid', 'ER', 'v_cds',
-                    'p_cdsX', 'p_cdsY', 'p_cdsZ',
-                    'p_lndX', 'p_lndY', 'Len']:
-            #print(col)
-            if col in df.columns:
-                urf_data.iloc[ida:idb, urf_data.columns.get_loc(col)] = df[col].values
-            else:
-                raise KeyError(f"Column '{col}' missing in file {fname}")
+        valid_lines = []
+        valid_line_numbers = []
+        n_errors_before = len(errors)
 
+        # Read in binary mode to detect null bytes reliably
+        with open(fname, 'rb') as f:
 
+            header = f.readline()
 
-        idx = 0
-        for k in por:
-            for suffix in ['mean', 'std', 'Age']:
-                colname = f"{suffix}{k}"
-                if colname not in df:
-                    raise KeyError(f"Column '{colname}' missing in {fname}")
-                urf_msa[ida:idb, idx] = df[colname].to_numpy()
-                idx += 1
+            if not header.strip() or b'\x00' in header:
+                raise ValueError(f"Invalid header in {fname}")
 
-        ida = idb
+            header_cols = [
+                col.strip()
+                for col in header.decode('utf-8-sig').split(',')
+            ]
 
-    valid_mask = ~urf_data['SrcID'].isna()
-    urf_data = urf_data.loc[valid_mask].reset_index(drop=True)
-    urf_msa = urf_msa[valid_mask.to_numpy()]
+            expected_cols = len(header_cols)
 
-    return urf_data, urf_msa
+            missing_cols = [
+                col for col in required_cols
+                if col not in header_cols
+            ]
+
+            if missing_cols:
+                raise KeyError(
+                    f"Missing columns in {fname}: {missing_cols}"
+                )
+
+            for line_no, line in enumerate(f, start=2):
+
+                stripped = line.strip()
+
+                actual_cols = (
+                    len(stripped.split(b','))
+                    if stripped else 0
+                )
+
+                n_null = line.count(b'\x00')
+
+                reasons = []
+
+                if not stripped:
+                    reasons.append("Empty line")
+
+                if actual_cols != expected_cols:
+                    reasons.append("Incorrect column count")
+
+                if n_null > 0:
+                    reasons.append("Contains null bytes")
+
+                if reasons:
+
+                    errors.append({
+                        'File': fname,
+                        'Rank': ii,
+                        'Line': line_no,
+                        'ExpectedCols': expected_cols,
+                        'ActualCols': actual_cols,
+                        'NullBytes': n_null,
+                        'Reason': "; ".join(reasons)
+                    })
+
+                    continue
+
+                valid_lines.append(line)
+                valid_line_numbers.append(line_no)
+
+        # Parse only structurally valid records
+        if valid_lines:
+
+            buffer = BytesIO(
+                header + b''.join(valid_lines)
+            )
+
+            df = pd.read_csv(buffer, index_col=False)
+            df.columns = df.columns.str.strip()
+
+            # Check all fields for invalid numeric values
+            numeric_df = df.apply(
+                pd.to_numeric, errors='coerce'
+            )
+
+            invalid_mask = numeric_df.isna().any(axis=1)
+
+            for jj in np.flatnonzero(invalid_mask.to_numpy()):
+
+                invalid_cols = numeric_df.columns[
+                    numeric_df.iloc[jj].isna()
+                ].tolist()
+
+                errors.append({
+                    'File': fname,
+                    'Rank': ii,
+                    'Line': valid_line_numbers[jj],
+                    'ExpectedCols': expected_cols,
+                    'ActualCols': expected_cols,
+                    'NullBytes': 0,
+                    'Reason': (
+                        "Invalid or missing numeric values: "
+                        + ", ".join(invalid_cols)
+                    )
+                })
+
+            df = numeric_df.loc[~invalid_mask]
+
+            nrows = len(df)
+            idb = ida + nrows
+
+            if idb > n_strml:
+                raise ValueError(
+                    f"Number of valid streamlines exceeds "
+                    f"preallocated size ({n_strml}) in {fname}"
+                )
+
+            # Populate streamline information
+            urf_data.iloc[
+                ida:idb, urf_data.columns.get_loc('SrcID')
+            ] = ii
+
+            urf_data.iloc[
+                ida:idb, urf_data.columns.get_loc('SrcInd')
+            ] = np.arange(ida, idb)
+
+            urf_data.iloc[ida:idb, 2:] = (
+                df[data_cols].to_numpy()
+            )
+
+            # Populate mean, std and Age for each porosity
+            urf_msa[ida:idb, :] = df[msa_cols].to_numpy()
+
+            ida = idb
+
+        else:
+            nrows = 0
+
+        if show_progress:
+
+            n_skipped = len(errors) - n_errors_before
+
+            print(
+                f"  Valid: {nrows:,} | "
+                f"Skipped: {n_skipped:,}"
+            )
+
+    # Remove unused preallocated rows
+    urf_data = urf_data.iloc[:ida].reset_index(drop=True)
+    urf_msa = urf_msa[:ida].copy()
+
+    urf_errors = pd.DataFrame(errors, columns=error_cols)
+
+    if not urf_errors.empty:
+        urf_errors = urf_errors.sort_values(
+            ['Rank', 'Line']
+        ).reset_index(drop=True)
+
+    if show_progress:
+        print(f"\nTotal valid streamlines: {ida:,}")
+        print(f"Total skipped records: {len(urf_errors):,}")
+
+    return urf_data, urf_msa, urf_errors
 
 def calculate_well_travel_time(wells, urf_data, urfs_msa, age_col=2):
     results = []
