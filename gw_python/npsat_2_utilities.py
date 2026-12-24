@@ -2449,3 +2449,483 @@ def wbf_flow_percentage(wbf_df, urf_df):
     totals.loc[~totals["Eid"].isin(wbf_df["Eid"]), "wbf_prc"] = 0.0
 
     return totals[["Eid", "wbf_prc"]]
+
+def reconstruct_raster_from_partitioned_gridded_interpolant(
+    master_file,
+    reference_raster,
+    period=0,
+    fill_value=0.0,
+    return_stats=False,
+    show_progress=False,
+    alignment_tol=1e-5,
+):
+    """
+    Reconstruct a two-dimensional raster from an NPSAT partitioned
+    gridded interpolant using the geometry of a reference raster.
+
+    The function reads the partitioned interpolant master file,
+    retrieves the corresponding grid IDs and values, and assembles
+    the individual partitions into a single raster.
+
+    The reconstructed raster follows the standard raster convention
+    where row zero corresponds to the northernmost row.
+
+    Only single-layer gridded interpolants are supported. Both
+    steady-state and transient value files are supported through
+    the period argument.
+
+    No unit conversion is performed.
+
+    Parameters
+    ----------
+    master_file : str or pathlib.Path
+        Path to the NPSAT partitioned gridded interpolant master
+        file.
+
+    reference_raster : str or pathlib.Path
+        Path to a georeferenced raster defining the dimensions,
+        spatial extent, and cell resolution of the output raster.
+        Only the raster geometry is used.
+
+    period : int, optional
+        Zero-based column index of the values to reconstruct.
+        Use 0 for steady-state datasets.
+        Default is 0.
+
+    fill_value : float, optional
+        Value assigned to raster cells without an active NPSAT
+        grid ID. Use np.nan to distinguish inactive cells from
+        cells with zero values.
+        Default is 0.0.
+
+    return_stats : bool, optional
+        If True, also return a DataFrame containing statistics
+        for each partition.
+        Default is False.
+
+    show_progress : bool, optional
+        If True, print information while reading each partition.
+        Default is False.
+
+    alignment_tol : float, optional
+        Maximum allowable spatial alignment error expressed as
+        a fraction of the reference raster cell size.
+        Default is 1e-5.
+
+    Returns
+    -------
+    raster : numpy.ndarray
+        Two-dimensional array of shape (nrow, ncol) containing
+        the reconstructed values in their original units.
+
+    active_mask : numpy.ndarray of bool
+        Two-dimensional Boolean array of shape (nrow, ncol).
+        True indicates that a value was assigned from an active
+        NPSAT grid ID.
+
+    stats : pandas.DataFrame, optional
+        Returned only when return_stats=True.
+
+        Contains the following fields:
+
+        partition_id : Zero-based partition identifier.
+        row_start    : First raster row of the partition.
+        row_end      : Exclusive last raster row.
+        col_start    : First raster column of the partition.
+        col_end      : Exclusive last raster column.
+        n_active     : Number of active raster cells.
+        n_negative   : Number of negative values.
+        n_zero       : Number of zero values.
+        n_positive   : Number of positive values.
+        min_value    : Minimum assigned value.
+        max_value    : Maximum assigned value.
+        mean_value   : Mean assigned value.
+        sum_values   : Sum of assigned values.
+        integral     : Sum of assigned values multiplied by
+                       the raster cell area.
+
+    Notes
+    -----
+    NPSAT gridded interpolant files store grid IDs starting
+    from the southernmost row. The grid IDs are therefore
+    reversed along the row axis to restore the conventional
+    raster ordering.
+
+    Negative grid IDs represent inactive cells. Negative data
+    values associated with valid grid IDs are preserved.
+
+    Partition locations are determined from the coordinates
+    stored in the master file because these are written with
+    greater numerical precision than the individual grid-file
+    headers.
+
+    Partitions are read individually to reduce peak memory
+    requirements.
+
+    The reference raster and the NPSAT interpolant must use
+    the same coordinate reference system and grid alignment.
+
+    For recharge expressed in m/day and raster dimensions
+    expressed in meters, the integral represents the total
+    recharge volume in m³/day.
+    """
+
+    import rasterio
+
+    master_file = Path(master_file)
+    reference_raster = Path(reference_raster)
+
+    # ---------------------------------------------------------
+    # Validate input arguments
+    # ---------------------------------------------------------
+    if not isinstance(period, (int, np.integer)) or period < 0:
+        raise ValueError(
+            "period must be a nonnegative integer."
+        )
+
+    if alignment_tol < 0:
+        raise ValueError(
+            "alignment_tol must be nonnegative."
+        )
+
+    # ---------------------------------------------------------
+    # Read reference raster geometry
+    # ---------------------------------------------------------
+    with rasterio.open(reference_raster) as src:
+
+        nrow = src.height
+        ncol = src.width
+
+        transform = src.transform
+
+        dx = transform.a
+        dy = abs(transform.e)
+
+        xmin = src.bounds.left
+        ymax = src.bounds.top
+
+        if (
+            transform.a <= 0
+            or transform.e >= 0
+            or not np.isclose(transform.b, 0)
+            or not np.isclose(transform.d, 0)
+        ):
+            raise ValueError(
+                "The reference raster must be north-up "
+                "without rotation or shear."
+            )
+
+    cell_area = dx * dy
+
+    # ---------------------------------------------------------
+    # Read partition metadata
+    # ---------------------------------------------------------
+    partitions = read_partitioned_gridded_interpolant(
+        str(master_file),
+        read_values=False,
+        read_grid=False
+    )
+
+    if len(partitions) == 0:
+        raise ValueError(
+            f"No partitions found in {master_file}"
+        )
+
+    # ---------------------------------------------------------
+    # Initialize output arrays
+    # ---------------------------------------------------------
+    raster = np.full(
+        (nrow, ncol),
+        fill_value,
+        dtype=np.float64
+    )
+
+    active_mask = np.zeros(
+        (nrow, ncol),
+        dtype=bool
+    )
+
+    records = []
+
+    if show_progress:
+
+        print(f"Master file: {master_file}")
+        print(f"Raster dimensions: {nrow:,} × {ncol:,}")
+        print(f"Cell dimensions: {dx} × {dy}")
+        print(f"Number of partitions: {len(partitions)}")
+        print(f"Selected period: {period}")
+        print("-" * 70)
+
+    # ---------------------------------------------------------
+    # Process individual partitions
+    # ---------------------------------------------------------
+    for ip, part in enumerate(partitions):
+
+        if part["Type"].upper() != "GRIDDED":
+            raise ValueError(
+                f"Partition {ip}: unsupported interpolant "
+                f"type '{part['Type']}'."
+            )
+
+        # -----------------------------------------------------
+        # Resolve grid and value file paths
+        # -----------------------------------------------------
+        grid_file = Path(part["grid_file"])
+        value_file = Path(part["value_file"])
+
+        if not grid_file.is_absolute():
+            grid_file = master_file.parent / grid_file
+
+        if not value_file.is_absolute():
+            value_file = master_file.parent / value_file
+
+        # -----------------------------------------------------
+        # Read partition grid
+        # -----------------------------------------------------
+        grid = read_gridded_interpolant_grid(
+            str(grid_file)
+        )
+
+        if grid["nlay"] != 1:
+            raise ValueError(
+                f"Partition {ip}: only single-layer "
+                "gridded interpolants are supported."
+            )
+
+        # -----------------------------------------------------
+        # Read the selected period only
+        # -----------------------------------------------------
+        try:
+
+            values = np.loadtxt(
+                value_file,
+                dtype=np.float64,
+                usecols=(period,),
+                ndmin=1
+            )
+
+        except ValueError as exc:
+
+            raise ValueError(
+                f"Partition {ip}: unable to read period "
+                f"{period} from {value_file}."
+            ) from exc
+
+        if not np.isfinite(values).all():
+            raise ValueError(
+                f"Partition {ip}: nonfinite data values."
+            )
+
+        # -----------------------------------------------------
+        # Verify cell resolution
+        # -----------------------------------------------------
+        pdx, pdy = grid["cellsize"]
+
+        if not np.allclose(
+            [pdx, pdy],
+            [dx, dy],
+            rtol=0,
+            atol=1e-6
+        ):
+            raise ValueError(
+                f"Partition {ip}: cell size mismatch. "
+                f"Expected ({dx}, {dy}), "
+                f"received ({pdx}, {pdy})."
+            )
+
+        # -----------------------------------------------------
+        # Convert NPSAT grid ordering to raster ordering
+        # -----------------------------------------------------
+        ids = np.asarray(
+            grid["grid_ids"],
+            dtype=np.int64
+        )[::-1, :]
+
+        nr, nc = ids.shape
+
+        valid = ids >= 0
+
+        n_active = int(np.count_nonzero(valid))
+
+        if n_active > 0:
+
+            max_id = ids[valid].max()
+
+            if max_id >= len(values):
+                raise ValueError(
+                    f"Partition {ip}: maximum grid ID "
+                    f"{max_id} exceeds the available "
+                    f"{len(values)} value rows."
+                )
+
+        # -----------------------------------------------------
+        # Determine partition extent from master coordinates
+        # -----------------------------------------------------
+        coords = np.asarray(
+            part["coords"],
+            dtype=np.float64
+        )
+
+        if (
+            coords.ndim != 2
+            or coords.shape[0] < 2
+            or coords.shape[1] != 2
+            or not np.isfinite(coords).all()
+        ):
+            raise ValueError(
+                f"Partition {ip}: invalid master coordinates."
+            )
+
+        pxmin = coords[:, 0].min()
+        pxmax = coords[:, 0].max()
+
+        pymin = coords[:, 1].min()
+        pymax = coords[:, 1].max()
+
+        # -----------------------------------------------------
+        # Verify partition dimensions
+        # -----------------------------------------------------
+        extent_ncol = (pxmax - pxmin) / dx
+        extent_nrow = (pymax - pymin) / dy
+
+        if (
+            abs(extent_ncol - nc) > alignment_tol
+            or abs(extent_nrow - nr) > alignment_tol
+        ):
+            raise ValueError(
+                f"Partition {ip}: master extent does not "
+                "match the grid dimensions."
+            )
+
+        # -----------------------------------------------------
+        # Calculate row and column offsets
+        # -----------------------------------------------------
+        col_float = (pxmin - xmin) / dx
+        row_float = (ymax - pymax) / dy
+
+        c0 = int(round(col_float))
+        r0 = int(round(row_float))
+
+        if (
+            abs(col_float - c0) > alignment_tol
+            or abs(row_float - r0) > alignment_tol
+        ):
+            raise ValueError(
+                f"Partition {ip}: spatial misalignment "
+                "with the reference raster."
+            )
+
+        r1 = r0 + nr
+        c1 = c0 + nc
+
+        # -----------------------------------------------------
+        # Verify partition bounds
+        # -----------------------------------------------------
+        if (
+            r0 < 0
+            or c0 < 0
+            or r1 > nrow
+            or c1 > ncol
+        ):
+            raise ValueError(
+                f"Partition {ip}: partition extends beyond "
+                "the reference raster dimensions."
+            )
+
+        # -----------------------------------------------------
+        # Extract views of the output arrays
+        # -----------------------------------------------------
+        raster_block = raster[r0:r1, c0:c1]
+
+        mask_block = active_mask[r0:r1, c0:c1]
+
+        # -----------------------------------------------------
+        # Check for overlapping active cells
+        # -----------------------------------------------------
+        n_overlap = np.count_nonzero(mask_block[valid])
+
+        if n_overlap > 0:
+            raise ValueError(
+                f"Partition {ip}: {n_overlap:,} active "
+                "cells overlap previously assigned cells."
+            )
+
+        # -----------------------------------------------------
+        # Assign values using the local grid IDs
+        # -----------------------------------------------------
+        cell_values = values[ids[valid]]
+
+        raster_block[valid] = cell_values
+        mask_block[valid] = True
+
+        # -----------------------------------------------------
+        # Optional partition statistics
+        # -----------------------------------------------------
+        if return_stats:
+
+            records.append({
+                "partition_id": ip,
+                "row_start": r0,
+                "row_end": r1,
+                "col_start": c0,
+                "col_end": c1,
+                "n_active": n_active,
+                "n_negative": int(np.count_nonzero(
+                    cell_values < 0
+                )),
+                "n_zero": int(np.count_nonzero(
+                    cell_values == 0
+                )),
+                "n_positive": int(np.count_nonzero(
+                    cell_values > 0
+                )),
+                "min_value": (
+                    cell_values.min() if n_active else np.nan
+                ),
+                "max_value": (
+                    cell_values.max() if n_active else np.nan
+                ),
+                "mean_value": (
+                    cell_values.mean() if n_active else np.nan
+                ),
+                "sum_values": cell_values.sum(),
+                "integral": cell_values.sum() * cell_area,
+            })
+
+        if show_progress:
+
+            print(
+                f"Partition {ip + 1:3d}/{len(partitions):3d}"
+                f" | Active cells: {n_active:10,}"
+                f" | Integral: "
+                f"{cell_values.sum() * cell_area:16,.4f}"
+            )
+
+    # ---------------------------------------------------------
+    # Final summary
+    # ---------------------------------------------------------
+    if show_progress:
+
+        print("-" * 70)
+
+        print(
+            f"Total active cells: "
+            f"{np.count_nonzero(active_mask):,}"
+        )
+
+        print(
+            f"Total integral: "
+            f"{np.sum(raster, where=active_mask) * cell_area:,.6f}"
+        )
+
+    # ---------------------------------------------------------
+    # Return results
+    # ---------------------------------------------------------
+    if return_stats:
+
+        stats = pd.DataFrame(records)
+
+        return raster, active_mask, stats
+
+    return raster, active_mask
+
