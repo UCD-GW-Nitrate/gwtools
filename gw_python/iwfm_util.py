@@ -1421,3 +1421,27 @@ def assign_boundary_head_elevations(
         raise ValueError("Non-finite values found in bc_elev.")
 
     return parts_out, bc_heads, bc_elev
+
+
+def build_element_geometry(nd, elem, crs=3310):
+
+    # Generate element polygons
+    elem_gdf = mesh_to_gdf(nd, elem, crs)
+
+    # Restore remaining original element fields using element IDs
+    elem_gdf = elem_gdf.merge(
+        elem.drop(columns=["IRGE"]),
+        on="IE",
+        how="left",
+        validate="one_to_one"
+    )
+
+    # Identify quadrilateral elements
+    elem_gdf["is_quad"] = elem_gdf["ND4"] != 0
+
+    # Calculate geometric barycenters
+    centroids = elem_gdf.geometry.centroid
+    elem_gdf["bcx"] = centroids.x
+    elem_gdf["bcy"] = centroids.y
+
+    return elem_gdf
